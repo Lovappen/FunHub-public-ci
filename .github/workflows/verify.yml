@@ -157,6 +157,17 @@ jobs:
                   for field in fields:
                       totals[field] += int(result.get(field, 0))
               print("Server assertions: " + ", ".join(f"{field}={totals[field]}" for field in fields))
+              for label, name in (
+                  ("Shared sign-in integration", "TryJoyLoginIntegrationTest"),
+                  ("Shared sign-in TLS transport", "TryJoyHttpsClientTest"),
+                  ("Phone account ownership integration", "PhoneLinkOtpIntegrationTest"),
+              ):
+                  matches = tuple(report for report in reports if report.name.endswith(f".{name}.xml"))
+                  if len(matches) != 1:
+                      print(f"{label}: report unavailable")
+                      continue
+                  suite = ET.parse(matches[0]).getroot()
+                  print(f"{label}: " + ", ".join(f"{field}={int(suite.get(field, 0))}" for field in fields))
               replays = (
                   ("AuthDomainReplayTest", "verify_auth_domain.ts"),
                   ("PhoneLinkLoopbackReplayTest", "verify_phone_link_loopback.ts"),
@@ -196,7 +207,7 @@ jobs:
                           reason = "js_assertion"
                           lines = re.findall(rf"{re.escape(script)}:(\d+):\d+", child_output)
                           if lines:
-                              print(f"Account replay {index} assertion line: {int(lines[0])}")
+                              print(f"Account replay {index} assertion stack lines: " + ",".join(str(int(line)) for line in lines[:4]))
                       elif any(mark in child_output for mark in ("syntaxerror", "typeerror", "referenceerror", "bun install", "error:")):
                           reason = "js_runtime"
                       elif any(mark in details for mark in ("replay failed", "cannot run program")):
@@ -210,12 +221,15 @@ jobs:
               print("Server assertions: no test reports")
           PYTHON
               if (( maven_status == 0 )); then
-                run_stage 'Required account ownership replays' python3 - <<'PYTHON'
+                run_stage 'Required account integration and replay checks' python3 - <<'PYTHON'
           from pathlib import Path
           import xml.etree.ElementTree as ET
 
           directory = Path("target/surefire-reports")
           required = (
+              "TryJoyLoginIntegrationTest",
+              "TryJoyHttpsClientTest",
+              "PhoneLinkOtpIntegrationTest",
               "AuthDomainReplayTest",
               "PhoneLinkLoopbackReplayTest",
               "PhoneLinkAccountTransitionReplayTest",
