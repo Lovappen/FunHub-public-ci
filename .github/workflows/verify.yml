@@ -145,6 +145,7 @@ jobs:
               mvn --batch-mode --no-transfer-progress "-Djava.io.tmpdir=$scratch/java-temp" test >>"$log" 2>&1 || maven_status=$?
               python3 - <<'PYTHON' 2>>"$log" || true
           from pathlib import Path
+          import re
           import xml.etree.ElementTree as ET
 
           reports = tuple(Path("target/surefire-reports").glob("TEST-*.xml"))
@@ -156,11 +157,21 @@ jobs:
                   for field in fields:
                       totals[field] += int(result.get(field, 0))
               print("Server assertions: " + ", ".join(f"{field}={totals[field]}" for field in fields))
-              classes = ("AuthDomainReplayTest", "PhoneLinkLoopbackReplayTest", "PhoneLinkAccountTransitionReplayTest")
+              replays = (
+                  ("AuthDomainReplayTest", "verify_auth_domain.ts"),
+                  ("PhoneLinkLoopbackReplayTest", "verify_phone_link_loopback.ts"),
+                  ("PhoneLinkAccountTransitionReplayTest", "verify_phone_link_account_transition.ts"),
+              )
               categories = dict.fromkeys(("timeout", "module", "connectivity", "js_assertion", "js_runtime", "process_no_output", "process", "application_assertion"), 0)
               for report in reports:
-                  if not any(report.name.endswith(f".{name}.xml") for name in classes):
+                  replay = next(
+                      ((index, script) for index, (name, script) in enumerate(replays, 1)
+                       if report.name.endswith(f".{name}.xml")),
+                      None,
+                  )
+                  if replay is None:
                       continue
+                  index, script = replay
                   suite = ET.parse(report).getroot()
                   for case in suite.findall("testcase"):
                       problem = case.find("failure")
@@ -183,6 +194,9 @@ jobs:
                           reason = "connectivity"
                       elif any(mark in child_output for mark in ("assertionerror", "err_assertion")):
                           reason = "js_assertion"
+                          lines = re.findall(rf"{re.escape(script)}:(\d+):\d+", child_output)
+                          if lines:
+                              print(f"Account replay {index} assertion line: {int(lines[0])}")
                       elif any(mark in child_output for mark in ("syntaxerror", "typeerror", "referenceerror", "bun install", "error:")):
                           reason = "js_runtime"
                       elif any(mark in details for mark in ("replay failed", "cannot run program")):
