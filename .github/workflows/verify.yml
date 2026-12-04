@@ -54,7 +54,7 @@ jobs:
           distribution: temurin
           java-version: '17'
       - uses: actions/setup-node@v4
-        if: matrix.lane == 'guest'
+        if: matrix.lane != 'host'
         with:
           node-version: '22'
       - name: Run isolated verification
@@ -131,6 +131,11 @@ jobs:
 
           case "$LANE" in
             server)
+              run_stage 'Server replay runtime installation' npm install --prefix "$scratch/replay-tools" --no-audit --no-fund bun@1.3.9
+              export PATH="$scratch/replay-tools/node_modules/.bin:$PATH"
+              export FUNHUB_AUTH_DOMAIN_REPLAY="$app_repo/FunHub/tool/verify_auth_domain.ts"
+              export FUNHUB_PHONE_LINK_REPLAY="$app_repo/FunHub/tool/verify_phone_link_loopback.ts"
+              export FUNHUB_PHONE_LINK_ACCOUNT_TRANSITION_REPLAY="$app_repo/FunHub/tool/verify_phone_link_account_transition.ts"
               cd "$app_repo/Server"
               maven_status=0
               mvn --batch-mode --no-transfer-progress test >>"$log" 2>&1 || maven_status=$?
@@ -151,6 +156,26 @@ jobs:
               print("Server assertions: no test reports")
           PYTHON
               if (( maven_status == 0 )); then
+                run_stage 'Required account ownership replays' python3 - <<'PYTHON'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          directory = Path("target/surefire-reports")
+          required = (
+              "AuthDomainReplayTest",
+              "PhoneLinkLoopbackReplayTest",
+              "PhoneLinkAccountTransitionReplayTest",
+          )
+          for name in required:
+              matches = tuple(directory.glob(f"TEST-*.{name}.xml"))
+              if len(matches) != 1:
+                  raise SystemExit(1)
+              suite = ET.parse(matches[0]).getroot()
+              if not int(suite.get("tests", 0)) or any(
+                  int(suite.get(field, 0)) for field in ("failures", "errors", "skipped")
+              ):
+                  raise SystemExit(1)
+          PYTHON
                 printf '%s\n' 'Server compilation and tests: passed'
               else
                 if grep -Eq 'Could not resolve dependencies|Could not transfer artifact|Non-resolvable parent POM' "$log"; then

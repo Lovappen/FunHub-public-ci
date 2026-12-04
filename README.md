@@ -2,7 +2,7 @@
 
 This public repository runs source-level verification of pinned private source on disposable GitHub-hosted Ubuntu runners.
 
-- **Server** compiles and runs Maven tests on Java 17. The public log reports test counts and a fixed failure phase if available.
+- **Server** compiles and runs Maven tests on Java 17, including three login and account ownership replays with in-memory H2. The public log reports test counts and a fixed failure phase if available.
 - **Guest** typechecks TypeScript and runs selected authentication and navigation tests.
 - **Host** resolves the pinned Flutter and Pocket dependencies, applies compatibility patches, and compiles and runs host configuration tests using a source manifest fixture.
 
