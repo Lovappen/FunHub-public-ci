@@ -318,3 +318,175 @@ jobs:
             exit 1
           fi
           printf '%s\n' 'AR host checks: passed'
+
+  verify-ar-guest:
+    if: github.ref == 'refs/heads/main'
+    name: verify-ar-guest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Download fixed source snapshot
+        shell: bash
+        env:
+          AR_FUNHUB_SOURCE_SNAPSHOT_URL: ${{ secrets.AR_FUNHUB_SOURCE_SNAPSHOT_URL }}
+        run: |
+          set -euo pipefail
+          umask 077
+          scratch="$(mktemp -d "$RUNNER_TEMP/funhub-ar-guest-verification.XXXXXXXX")"
+          printf 'FUNHUB_CI_DIR=%s\n' "$scratch" >>"$GITHUB_ENV"
+          mkdir "$scratch/work"
+          if ! python3 snapshots.py extract --pins source-pins-ar.json --secret-prefix AR_ funhub "$scratch/work/FunHub" >"$scratch/private.log" 2>&1; then
+            printf '%s\n' 'FunHub snapshot failed. Refresh snapshots before dispatching again.'
+            exit 1
+          fi
+          printf '%s\n' 'Pinned FunHub snapshot: passed'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Run isolated AR guest verification
+        shell: bash
+        env:
+          CI: 'true'
+        run: |
+          set -euo pipefail
+          umask 077
+          scratch="$FUNHUB_CI_DIR"
+          app_repo="$scratch/work/FunHub"
+          log="$scratch/private.log"
+
+          run_stage() {
+            local stage="$1"
+            shift
+            if "$@" >>"$log" 2>&1; then
+              printf '%s: passed\n' "$stage"
+            else
+              local status=$?
+              printf '%s: failed (exit %s)\n' "$stage" "$status"
+              exit "$status"
+            fi
+          }
+
+          cd "$app_repo/FunHub/js"
+          run_stage 'Guest dev dependency installation' npm ci --ignore-scripts
+          run_stage 'Guest TypeScript check' npm run check
+
+          if [[ -d shared/ar-interaction ]] && find shared/ar-interaction -type f -name '*.test.ts' -print -quit | grep -q .; then
+            junit_xml="$scratch/ar-junit.xml"
+            rm -f "$junit_xml"
+            bun_status=0
+            npm exec --yes --package=bun@1.3.9 -- bun test --reporter=junit --reporter-outfile="$junit_xml" shared/ar-interaction >>"$log" 2>&1 || bun_status=$?
+            python3 - "$junit_xml" "$bun_status" <<'PYTHON'
+          from pathlib import Path, PurePosixPath
+          import re
+          import sys
+          import xml.etree.ElementTree as ET
+
+          xml_path = Path(sys.argv[1])
+          test_exit = int(sys.argv[2])
+
+          counts = {}
+          suite_order = []
+          file_name_re = re.compile(
+              r"(?:\.(?:[cm]?[jt]sx?|test|spec)$|\.(?:test|spec)\.)",
+              re.IGNORECASE,
+          )
+
+          def safe_int(value):
+              try:
+                  return int(value or 0)
+              except (TypeError, ValueError):
+                  return 0
+
+          def basename_of(raw):
+              normalized = raw.replace("\\", "/").strip()
+              return PurePosixPath(normalized).name or "unknown"
+
+          def looks_like_file(raw):
+              normalized = raw.replace("\\", "/").strip()
+              if not normalized:
+                  return False
+              return bool(file_name_re.search(PurePosixPath(normalized).name))
+
+          def ensure_bucket(name):
+              clean = re.sub(r"[\r\n\t]+", " ", name).strip() or "unknown"
+              if clean not in counts:
+                  counts[clean] = {"pass": 0, "fail": 0, "skip": 0}
+                  suite_order.append(clean)
+              return counts[clean]
+
+          def walk_suite(suite, current_file):
+              file_attr = (suite.get("file") or "").strip()
+              raw_name = (suite.get("name") or "").strip()
+              if file_attr:
+                  next_file = basename_of(file_attr)
+              elif looks_like_file(raw_name):
+                  next_file = basename_of(raw_name)
+              else:
+                  next_file = current_file
+
+              leaf_name = next_file or (basename_of(raw_name) if raw_name else "unknown")
+
+              child_suites = [child for child in suite if child.tag == "testsuite"]
+              child_cases = [child for child in suite if child.tag == "testcase"]
+
+              for case in child_cases:
+                  bucket = ensure_bucket(leaf_name)
+                  if case.find("failure") is not None or case.find("error") is not None:
+                      bucket["fail"] += 1
+                  elif case.find("skipped") is not None or case.get("status") == "skipped":
+                      bucket["skip"] += 1
+                  else:
+                      bucket["pass"] += 1
+
+              for child_suite in child_suites:
+                  walk_suite(child_suite, next_file)
+
+              if not child_suites and not child_cases:
+                  tests_attr = safe_int(suite.get("tests"))
+                  failures_attr = safe_int(suite.get("failures"))
+                  errors_attr = safe_int(suite.get("errors"))
+                  skipped_attr = safe_int(suite.get("skipped"))
+                  fail_count = failures_attr + errors_attr
+                  if tests_attr > 0 or fail_count > 0 or skipped_attr > 0:
+                      bucket = ensure_bucket(leaf_name)
+                      bucket["pass"] += max(0, tests_attr - fail_count - skipped_attr)
+                      bucket["fail"] += fail_count
+                      bucket["skip"] += skipped_attr
+
+          parse_error = False
+          if xml_path.is_file() and xml_path.stat().st_size > 0:
+              try:
+                  root = ET.parse(xml_path).getroot()
+              except (OSError, ET.ParseError):
+                  parse_error = True
+              else:
+                  if root.tag == "testsuites":
+                      for child in root:
+                          if child.tag == "testsuite":
+                              walk_suite(child, None)
+                  elif root.tag == "testsuite":
+                      walk_suite(root, None)
+
+          total_pass = sum(c["pass"] for c in counts.values())
+          total_fail = sum(c["fail"] for c in counts.values())
+          total_skip = sum(c["skip"] for c in counts.values())
+
+          for name in suite_order:
+              c = counts[name]
+              print(f"AR gameplay tests [{name}]: pass={c['pass']}, fail={c['fail']}, skip={c['skip']}")
+
+          print(f"AR gameplay tests summary: pass={total_pass}, fail={total_fail}, skip={total_skip}")
+
+          if total_fail > 0 or test_exit != 0 or parse_error:
+              exit_code = test_exit if test_exit != 0 else 1
+              print(f"AR gameplay tests: failed (exit {exit_code})")
+              raise SystemExit(exit_code)
+
+          print("AR gameplay tests: passed")
+          PYTHON
+          else
+            printf '%s\n' 'AR gameplay tests: skipped (absent)'
+          fi
