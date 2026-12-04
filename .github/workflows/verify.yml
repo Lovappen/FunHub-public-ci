@@ -152,6 +152,35 @@ jobs:
                   for field in fields:
                       totals[field] += int(result.get(field, 0))
               print("Server assertions: " + ", ".join(f"{field}={totals[field]}" for field in fields))
+              classes = ("AuthDomainReplayTest", "PhoneLinkLoopbackReplayTest", "PhoneLinkAccountTransitionReplayTest")
+              categories = dict.fromkeys(("timeout", "module", "connectivity", "process", "application_assertion"), 0)
+              for report in reports:
+                  if not any(report.name.endswith(f".{name}.xml") for name in classes):
+                      continue
+                  suite = ET.parse(report).getroot()
+                  for case in suite.findall("testcase"):
+                      problem = case.find("failure")
+                      if problem is None:
+                          problem = case.find("error")
+                      if problem is None:
+                          continue
+                      details = (
+                          problem.get("message", "") + " " + (problem.text or "") + " "
+                          + " ".join(item.text or "" for item in case if item.tag in ("system-out", "system-err"))
+                      ).lower()
+                      if any(mark in details for mark in ("timed out", "timeoutexception")):
+                          reason = "timeout"
+                      elif any(mark in details for mark in ("cannot find module", "module_not_found", "could not resolve", "error resolving")):
+                          reason = "module"
+                      elif any(mark in details for mark in ("econnrefused", "econnreset", "connectexception", "unable to connect")):
+                          reason = "connectivity"
+                      elif any(mark in details for mark in ("replay failed", "cannot run program")):
+                          reason = "process"
+                      else:
+                          reason = "application_assertion"
+                      categories[reason] += 1
+              if sum(categories.values()):
+                  print("Account replay failures: " + ", ".join(f"{key}={value}" for key, value in categories.items()))
           else:
               print("Server assertions: no test reports")
           PYTHON
