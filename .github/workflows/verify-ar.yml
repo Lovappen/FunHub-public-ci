@@ -1,0 +1,320 @@
+name: FunHub AR host verification
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: funhub-ar-verification
+  cancel-in-progress: true
+
+jobs:
+  verify-ar:
+    if: github.ref == 'refs/heads/main'
+    name: verify-ar
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Download fixed source snapshots
+        shell: bash
+        env:
+          AR_FUNHUB_SOURCE_SNAPSHOT_URL: ${{ secrets.AR_FUNHUB_SOURCE_SNAPSHOT_URL }}
+          AR_TFTC_SOURCE_SNAPSHOT_URL: ${{ secrets.AR_TFTC_SOURCE_SNAPSHOT_URL }}
+        run: |
+          set -euo pipefail
+          umask 077
+          scratch="$(mktemp -d "$RUNNER_TEMP/funhub-ar-verification.XXXXXXXX")"
+          printf 'FUNHUB_CI_DIR=%s\n' "$scratch" >>"$GITHUB_ENV"
+          mkdir "$scratch/work" "$scratch/Github"
+          if ! python3 snapshots.py extract --pins source-pins-ar.json --secret-prefix AR_ funhub "$scratch/work/FunHub" >"$scratch/private.log" 2>&1; then
+            printf '%s\n' 'FunHub snapshot failed. Refresh snapshots before dispatching again.'
+            exit 1
+          fi
+          printf '%s\n' 'Pinned FunHub snapshot: passed'
+          if ! python3 snapshots.py extract --pins source-pins-ar.json --secret-prefix AR_ tftc "$scratch/Github/pocket-tftc" >>"$scratch/private.log" 2>&1; then
+            printf '%s\n' 'TFTC snapshot failed. Refresh snapshots before dispatching again.'
+            exit 1
+          fi
+          printf '%s\n' 'Pinned TFTC snapshot: passed'
+      - name: Run isolated AR host verification
+        shell: bash
+        env:
+          POCKET_KEY: ${{ secrets.POCKET_SOURCE_DEPLOY_KEY }}
+          CI: 'true'
+          FLUTTER_SUPPRESS_ANALYTICS: 'true'
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          umask 077
+          scratch="$FUNHUB_CI_DIR"
+          app_repo="$scratch/work/FunHub"
+          log="$scratch/private.log"
+
+          run_stage() {
+            local stage="$1"
+            shift
+            if "$@" >>"$log" 2>&1; then
+              printf '%s: passed\n' "$stage"
+            else
+              local status=$?
+              printf '%s: failed (exit %s)\n' "$stage" "$status"
+              exit "$status"
+            fi
+          }
+
+          failures=0
+          run_check() {
+            local check="$1"
+            shift
+            local status=0
+            "$@" || status=$?
+            if (( status == 0 )); then
+              printf '%s: passed\n' "$check"
+            else
+              printf '%s: failed (exit %s)\n' "$check" "$status"
+              failures=$((failures + 1))
+            fi
+          }
+
+          if [[ -z "$POCKET_KEY" ]]; then
+            printf '%s\n' 'Pocket checkout: POCKET_SOURCE_DEPLOY_KEY is required.'
+            exit 1
+          fi
+          ssh_dir="$scratch/ssh"
+          mkdir "$ssh_dir"
+          printf '%s\n' "$POCKET_KEY" >"$ssh_dir/pocket"
+          unset POCKET_KEY
+          printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' >"$ssh_dir/known_hosts"
+
+          remove_credentials() {
+            rm -f "$ssh_dir/pocket" "$ssh_dir/known_hosts"
+          }
+          trap remove_credentials EXIT
+
+          fetch_pocket() {
+            local prepare="$app_repo/FunHub/tool/prepare_beta_workspace.sh"
+            local pocket_pin android_pin tftc_pin staged_tftc_pin
+            pocket_pin="$(sed -n 's/^readonly pocket_revision=//p' "$prepare")"
+            android_pin="$(sed -n 's/^readonly android_native_revision=//p' "$prepare")"
+            tftc_pin="$(sed -n 's/^readonly tftc_revision=//p' "$prepare")"
+            staged_tftc_pin="$(python3 -c 'import json; print(json.load(open("source-pins-ar.json"))["tftc"])')"
+            [[ "$pocket_pin" =~ ^[a-f0-9]{40}$ && "$android_pin" =~ ^[a-f0-9]{40}$ && "$tftc_pin" == "$staged_tftc_pin" ]] &&
+              git init --quiet "$scratch/Github/pocket" &&
+              GIT_SSH_COMMAND="ssh -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=\"$ssh_dir/known_hosts\" -i \"$ssh_dir/pocket\"" \
+                git -C "$scratch/Github/pocket" fetch --no-tags --depth=1 git@github.com:PocketFlutter/Pocket.git "$pocket_pin" "$android_pin" &&
+              git -C "$scratch/Github/pocket" checkout --quiet --detach "$pocket_pin"
+          }
+          run_stage 'Pinned Pocket source checkout' fetch_pocket
+          remove_credentials
+
+          pocket="$scratch/Github/pocket"
+          tools="$app_repo/FunHub/tool"
+          archive_patch="$tools/pocket-sdk-patches/pocketjs-pinned-archive.patch"
+          run_stage 'Pocket Bluetooth compatibility patches' bash "$tools/prepare_pocket_bluetooth.sh" --apply "$pocket"
+          run_stage 'Pocket compositor compatibility patches' bash "$tools/prepare_pocket_compositor.sh" --apply "$pocket"
+          if ! git -C "$pocket" apply --reverse --check "$archive_patch" >>"$log" 2>&1; then
+            run_stage 'PocketJS archive compatibility patch' git -C "$pocket" apply "$archive_patch"
+          fi
+          run_stage 'Pinned Flutter checkout' git clone --quiet --depth=1 --branch 3.50.1 https://github.com/flutter/flutter.git "$scratch/flutter"
+          run_stage 'Flutter revision verification' test "$(git -C "$scratch/flutter" rev-parse HEAD 2>>"$log")" = ae9b586f34a8443573f82ef57c3bf914a908cbf7
+          export FUNHUB_FLUTTER="$scratch/flutter/bin/flutter"
+
+          cd "$app_repo/FunHub"
+          # The configuration tests use source manifests. Satisfy the asset
+          # bundler without generating private vendor or release resources.
+          mkdir -p assets/pocket/systemui assets/pocket/apps/{auth,devices,remote-interaction,video-link,profile,activity,rankings,settings,support,about}
+          if [[ ! -f assets/pocket/catalog.json ]]; then
+            printf '%s\n' '{}' >assets/pocket/catalog.json
+          fi
+          run_stage 'SystemUI test asset staging' cp js/manifest.json assets/pocket/systemui/guest-manifest.json
+          run_stage 'Flutter dependency resolution' "$FUNHUB_FLUTTER" pub get
+          run_stage 'Flutter host configuration tests' "$FUNHUB_FLUTTER" test --no-pub \
+            test/integrations/pocket/funhub_host_config_plugin_test.dart \
+            test/integrations/pocket/funhub_system_ui_config_test.dart
+
+          run_flutter_analysis() {
+            local out="$scratch/analyze.machine.txt"
+            : >"$out"
+            local status=0
+            "$scratch/flutter/bin/dart" analyze --format=machine --no-fatal-warnings lib test >"$out" 2>>"$log" || status=$?
+            cat "$out" >>"$log"
+            python3 - "$out" "$status" <<'PYTHON'
+          from collections import Counter
+          from pathlib import Path
+          import re
+          import sys
+
+          lines = Path(sys.argv[1]).read_text(errors="replace").splitlines()
+          analyze_status = int(sys.argv[2])
+          error_codes = Counter()
+          total_errors = 0
+          other_diagnostics = 0
+          for line in lines:
+              parts = line.split("|", 4)
+              if len(parts) < 3:
+                  continue
+              severity, _, code = parts[0], parts[1], parts[2]
+              if severity == "ERROR":
+                  total_errors += 1
+                  safe_code = code if re.fullmatch(r"[A-Za-z0-9_]+", code) else "unknown"
+                  error_codes[safe_code] += 1
+              elif severity in ("WARNING", "INFO"):
+                  other_diagnostics += 1
+
+          if total_errors:
+              breakdown = ", ".join(f"{code}={count}" for code, count in sorted(error_codes.items()))
+              print(f"Flutter analysis errors: total={total_errors} ({breakdown})")
+              raise SystemExit(1)
+          if analyze_status != 0 and other_diagnostics == 0:
+              print(f"Flutter analysis errors: analyzer failed without diagnostics (exit {analyze_status})")
+              raise SystemExit(analyze_status)
+          print("Flutter analysis errors: total=0")
+          PYTHON
+          }
+
+          run_flutter_json_tests() {
+            local label="$1"
+            local workdir="$2"
+            local needs_pub_get="$3"
+            shift 3
+            local json_out="$scratch/test-output.jsonl"
+            : >"$json_out"
+            local status=0
+            (
+              cd "$workdir" || exit 1
+              if [[ "$needs_pub_get" == "yes" ]]; then
+                "$FUNHUB_FLUTTER" pub get >>"$log" 2>&1 || exit $?
+              fi
+              "$FUNHUB_FLUTTER" test "$@" >"$json_out" 2>>"$log"
+            ) || status=$?
+            cat "$json_out" >>"$log"
+            python3 - "$label" "$json_out" "$status" <<'PYTHON'
+          import json
+          from pathlib import Path, PurePosixPath
+          import sys
+
+          label = sys.argv[1]
+          json_path = Path(sys.argv[2])
+          test_exit = int(sys.argv[3])
+
+          suites = {}
+          suite_order = []
+          tests = {}
+          counts = {}
+          done_success = None
+
+          for raw in json_path.read_text(errors="replace").splitlines():
+              line = raw.strip()
+              if not line.startswith("{"):
+                  continue
+              try:
+                  event = json.loads(line)
+              except ValueError:
+                  continue
+              if not isinstance(event, dict):
+                  continue
+              etype = event.get("type")
+              if etype == "suite":
+                  suite = event.get("suite") or {}
+                  sid = suite.get("id")
+                  path = str(suite.get("path") or "unknown").replace("\\", "/")
+                  name = PurePosixPath(path).name or "unknown"
+                  if sid is not None:
+                      suites[sid] = name
+                  if name not in counts:
+                      counts[name] = {"pass": 0, "fail": 0, "skip": 0}
+                      suite_order.append(name)
+              elif etype == "testStart":
+                  test = event.get("test") or {}
+                  tid = test.get("id")
+                  if tid is not None:
+                      tests[tid] = test.get("suiteID")
+              elif etype == "testDone":
+                  tid = event.get("testID")
+                  sid = tests.get(tid)
+                  name = suites.get(sid, "unknown")
+                  if name not in counts:
+                      counts[name] = {"pass": 0, "fail": 0, "skip": 0}
+                      suite_order.append(name)
+                  result = event.get("result")
+                  skipped = bool(event.get("skipped"))
+                  hidden = bool(event.get("hidden"))
+                  if skipped:
+                      if not hidden:
+                          counts[name]["skip"] += 1
+                  elif result in ("failure", "error"):
+                      counts[name]["fail"] += 1
+                  elif result == "success" and not hidden:
+                      counts[name]["pass"] += 1
+              elif etype == "done":
+                  done_success = event.get("success")
+
+          total_pass = sum(c["pass"] for c in counts.values())
+          total_fail = sum(c["fail"] for c in counts.values())
+          total_skip = sum(c["skip"] for c in counts.values())
+
+          for name in suite_order:
+              c = counts[name]
+              print(f"{label} [{name}]: pass={c['pass']}, fail={c['fail']}, skip={c['skip']}")
+
+          if total_pass + total_fail + total_skip == 0:
+              if test_exit != 0:
+                  print(f"{label} summary: no test results (exit {test_exit})")
+                  raise SystemExit(test_exit)
+              print(f"{label} summary: pass=0, fail=0, skip=0")
+          else:
+              print(f"{label} summary: pass={total_pass}, fail={total_fail}, skip={total_skip}")
+
+          if total_fail > 0 or done_success is False or test_exit != 0:
+              raise SystemExit(test_exit or 1)
+          PYTHON
+          }
+
+          run_check 'Flutter analysis (errors)' run_flutter_analysis
+          run_check 'FunHub pocket host suites' run_flutter_json_tests \
+            'FunHub pocket host suites' "$app_repo/FunHub" no --no-pub -r json test/integrations/pocket test/pocket_compositor_motion_test.dart
+
+          if [[ -d "$pocket/sdk/packages/pocket_native_bridge" ]]; then
+            run_check 'Pocket native bridge package tests' run_flutter_json_tests \
+              'Pocket native bridge package tests' "$pocket/sdk/packages/pocket_native_bridge" yes -r json
+          else
+            printf '%s\n' 'Pocket native bridge package tests: skipped (package absent)'
+          fi
+
+          if [[ -f "$pocket/sdk/packages/pocket_system/test/pocket_system_host_test.dart" ]]; then
+            run_check 'Pocket system host tests' run_flutter_json_tests \
+              'Pocket system host tests' "$pocket/sdk/packages/pocket_system" yes -r json test/pocket_system_host_test.dart
+          else
+            printf '%s\n' 'Pocket system host tests: skipped (test absent)'
+          fi
+
+          if [[ -d "$pocket/sdk/packages/pocket_bluetooth/test" ]] && find "$pocket/sdk/packages/pocket_bluetooth/test" -name '*_test.dart' -print -quit | grep -q .; then
+            run_check 'Pocket bluetooth Dart tests' run_flutter_json_tests \
+              'Pocket bluetooth Dart tests' "$pocket/sdk/packages/pocket_bluetooth" yes -r json
+          else
+            printf '%s\n' 'Pocket bluetooth Dart tests: skipped (tests absent)'
+          fi
+
+          hw_suspend_tests=()
+          for candidate_test in test/bluetooth_suspend_preserve_test.dart test/bluetooth_scan_progress_test.dart; do
+            if [[ -f "$pocket/sdk/packages/pocket_hardware/$candidate_test" ]]; then
+              hw_suspend_tests+=("$candidate_test")
+            fi
+          done
+          if (( ${#hw_suspend_tests[@]} > 0 )); then
+            run_check 'Pocket hardware suspend tests' run_flutter_json_tests \
+              'Pocket hardware suspend tests' "$pocket/sdk/packages/pocket_hardware" yes -r json "${hw_suspend_tests[@]}"
+          else
+            printf '%s\n' 'Pocket hardware suspend tests: skipped (tests absent)'
+          fi
+
+          if (( failures > 0 )); then
+            printf 'AR host checks failed: %s check(s)\n' "$failures"
+            exit 1
+          fi
+          printf '%s\n' 'AR host checks: passed'

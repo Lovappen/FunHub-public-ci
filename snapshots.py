@@ -21,8 +21,24 @@ SOURCES = {
 }
 
 
+PINS_FILENAME_PATTERN = re.compile(r"source-pins(-[a-z0-9]+)?\.json")
+SECRET_PREFIX_PATTERN = re.compile(r"[A-Z0-9_]*")
+
+
 class SnapshotError(ValueError):
     pass
+
+
+def validate_pins_filename(pins_file):
+    if not isinstance(pins_file, str) or not PINS_FILENAME_PATTERN.fullmatch(pins_file):
+        raise SnapshotError("Source pins filename is invalid.")
+    return pins_file
+
+
+def validate_secret_prefix(secret_prefix):
+    if not isinstance(secret_prefix, str) or not SECRET_PREFIX_PATTERN.fullmatch(secret_prefix):
+        raise SnapshotError("Secret prefix is invalid.")
+    return secret_prefix
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -73,27 +89,31 @@ def gh(*args, data=None):
     return result.stdout
 
 
-def dispatch():
+def dispatch(pins_file="source-pins.json", workflow="verify.yml", secret_prefix=""):
+    pins_file = validate_pins_filename(pins_file)
+    secret_prefix = validate_secret_prefix(secret_prefix)
     pins = json.loads(gh("api", "-H", "Accept: application/vnd.github.raw+json",
-                         f"repos/{CI_REPO}/contents/source-pins.json?ref=main"))
+                         f"repos/{CI_REPO}/contents/{pins_file}?ref=main"))
     token = os.environ.pop("FUNHUB_SNAPSHOT_READ_TOKEN", "") or gh("auth", "token", "--hostname", "github.com").strip()
     if not token:
         raise SnapshotError("GitHub CLI login is required to request snapshots.")
     locations = {
-        secret: request_url(repository, pin_for(pins, source), token)
+        f"{secret_prefix}{secret}": request_url(repository, pin_for(pins, source), token)
         for source, (repository, secret) in SOURCES.items()
     }
     for secret, location in locations.items():
         gh("secret", "set", secret, "--repo", CI_REPO, data=location)
-    gh("workflow", "run", "verify.yml", "--repo", CI_REPO, "--ref", "main")
+    gh("workflow", "run", workflow, "--repo", CI_REPO, "--ref", "main")
     print("Issued two temporary source snapshots and dispatched verification.")
 
 
-def extract(source, dest):
-    pins = json.loads(Path(__file__).with_name("source-pins.json").read_text())
+def extract(source, dest, pins_file="source-pins.json", secret_prefix=""):
+    pins_file = validate_pins_filename(pins_file)
+    secret_prefix = validate_secret_prefix(secret_prefix)
+    pins = json.loads(Path(__file__).with_name(pins_file).read_text())
     repository, secret = SOURCES[source]
     pin = pin_for(pins, source)
-    url = os.environ.pop(secret, "")
+    url = os.environ.pop(f"{secret_prefix}{secret}", "")
     validate_url(url, repository, pin)
     names = repository.replace("/", "-").lower()
     root_pattern = re.compile(rf"{re.escape(names)}-([a-f0-9]{{7,40}})")
@@ -126,19 +146,24 @@ def extract(source, dest):
                 tar.extract(member, dest, filter="data")
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("dispatch")
+    dispatcher = commands.add_parser("dispatch")
+    dispatcher.add_argument("--pins", default="source-pins.json")
+    dispatcher.add_argument("--workflow", default="verify.yml")
+    dispatcher.add_argument("--secret-prefix", default="")
     extraction = commands.add_parser("extract")
+    extraction.add_argument("--pins", default="source-pins.json")
+    extraction.add_argument("--secret-prefix", default="")
     extraction.add_argument("source", choices=SOURCES)
     extraction.add_argument("dest", type=Path)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     try:
         if args.command == "dispatch":
-            dispatch()
+            dispatch(pins_file=args.pins, workflow=args.workflow, secret_prefix=args.secret_prefix)
         else:
-            extract(args.source, args.dest)
+            extract(args.source, args.dest, pins_file=args.pins, secret_prefix=args.secret_prefix)
     except HTTPError as error:
         parser.exit(1, f"Source snapshot request failed (HTTP {error.code}).\n")
     except SnapshotError as error:
