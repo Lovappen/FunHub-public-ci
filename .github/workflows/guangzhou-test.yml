@@ -1,0 +1,54 @@
+name: FunHub Guangzhou TEST
+
+on:
+  workflow_dispatch:
+    inputs:
+      dispatch_id:
+        description: Unique identifier for this dispatch
+        required: true
+        type: string
+
+run-name: FunHub Guangzhou TEST ${{ inputs.dispatch_id }}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: funhub-guangzhou-test
+  cancel-in-progress: false
+
+jobs:
+  guangzhou-test:
+    if: github.repository == 'Lovappen/FunHub-public-ci' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 95
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify pinned FunHub snapshot
+        env:
+          GZ_FUNHUB_SOURCE_SNAPSHOT_URL: ${{ secrets.GZ_FUNHUB_SOURCE_SNAPSHOT_URL }}
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          import re
+          import tempfile
+          from snapshots import extract
+
+          public_sha = os.environ["GITHUB_SHA"]
+          if not re.fullmatch("[0-9a-f]{40}", public_sha):
+              raise SystemExit("Invalid public workflow commit.")
+          try:
+              with tempfile.TemporaryDirectory(prefix="funhub-guangzhou-") as scratch:
+                  extract("funhub", Path(scratch) / "FunHub", secret_prefix="GZ_")
+          except Exception:
+              raise SystemExit("Pinned FunHub snapshot: failed; refresh the short-lived snapshot.") from None
+          print(f"Public workflow commit {public_sha}")
+          print("Pinned FunHub snapshot: passed")
+          PY
+      - name: Await Guangzhou TEST verdict
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 guangzhou-test.py await-status
