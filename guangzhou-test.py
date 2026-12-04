@@ -7,8 +7,10 @@ import os
 import re
 import time
 import uuid
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, build_opener
 
-from snapshots import CI_REPO, SOURCES, SnapshotError, gh, pin_for, request_url
+from snapshots import CI_REPO, SOURCES, NoRedirect, SnapshotError, gh, pin_for, request_url
 
 WORKFLOW = "guangzhou-test.yml"
 SECRET = "GZ_FUNHUB_SOURCE_SNAPSHOT_URL"
@@ -51,14 +53,35 @@ def await_status():
     if not PUBLIC_COMMIT.fullmatch(sha) or not RUN_NUMBER.fullmatch(run_id) or not RUN_NUMBER.fullmatch(attempt):
         raise SnapshotError("Invalid public workflow runtime identifiers.")
     context = f"funhub-gz-test/{run_id}/{attempt}"
+    token = os.environ.get("GH_TOKEN")
+    if not token:
+        raise SnapshotError("GitHub status-read token is unavailable.")
+    request = Request(f"https://api.github.com/repos/{CI_REPO}/commits/{sha}/statuses?per_page=100", headers={
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    })
+    opener = build_opener(NoRedirect)
     deadline = time.monotonic() + 90 * 60
     print("Waiting for the Guangzhou TEST executor verdict.", flush=True)
+    first_read = True
     while time.monotonic() < deadline:
         try:
-            statuses = json.loads(gh("api", f"repos/{CI_REPO}/commits/{sha}/statuses?per_page=100"))
-        except (SnapshotError, ValueError):
+            with opener.open(request, timeout=20) as response:
+                statuses = json.load(response)
+        except HTTPError as error:
+            rate_limited = error.code == 429 or (error.code == 403 and
+                           (error.headers.get("Retry-After") or error.headers.get("X-RateLimit-Remaining") == "0"))
+            if not rate_limited and error.code < 500:
+                raise SnapshotError(f"Public commit status read rejected (HTTP {error.code}).") from None
             time.sleep(30)
             continue
+        except URLError:
+            time.sleep(30)
+            continue
+        if first_read:
+            print("Public commit status read: passed", flush=True)
+            first_read = False
         for status in statuses:
             if status.get("context") != context or (status.get("creator") or {}).get("login") != MAINTAINER:
                 continue

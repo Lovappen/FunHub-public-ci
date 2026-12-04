@@ -12,6 +12,7 @@ run-name: FunHub Guangzhou TEST ${{ inputs.dispatch_id }}
 
 permissions:
   contents: read
+  statuses: read
 
 concurrency:
   group: funhub-guangzhou-test
