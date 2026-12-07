@@ -39,8 +39,6 @@ jobs:
           distribution: temurin
           java-version: "8"
 
-      - uses: docker/setup-buildx-action@v3
-
       - name: Login to container registry if publishing
         if: ${{ inputs.publish_image }}
         env:
@@ -126,27 +124,28 @@ jobs:
           trap 'echo "::error::Docker build/push failed" >&3' ERR
           exec >/dev/null 2>&1
           [[ -n "$IMAGE_REPO" ]]
-          META="$RUNNER_TEMP/buildx-meta.json"
           REPO_LOWER="${IMAGE_REPO,,}"
-          BUILDX_LOG="$RUNNER_TEMP/buildx.log"
+          TAG_URI="${REPO_LOWER}:sha-${SOURCE_SHA}"
+          CTX="$RUNNER_TEMP/src/tryfun-parent/tryfun-account-auth"
+          du -h "$CTX"/target/tryfun-account-auth-*.jar >&3 || true
+          BUILD_LOG="$RUNNER_TEMP/docker-build.log"
+          PUSH_LOG="$RUNNER_TEMP/docker-push.log"
           unset GITHUB_ACTIONS
-          timeout 1200 docker buildx build \
-            --progress=plain \
-            --provenance=false \
-            --sbom=false \
-            --tag "${REPO_LOWER}:sha-${SOURCE_SHA}" \
-            --output "type=image,push=true" \
-            --metadata-file "$META" \
-            "$RUNNER_TEMP/src/tryfun-parent/tryfun-account-auth" >"$BUILDX_LOG" 2>&1 || {
-              tail -n 30 "$BUILDX_LOG" | sed -E 's/[A-Za-z0-9_/+=-]{48,}/[REDACTED]/g' >&3 || true
-              exit 1
-            }
-          DIGEST="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1]))["containerimage.digest"]; assert d.startswith("sha256:"); print(d)' "$META")"
-          echo "IMAGE_REF=${REPO_LOWER}@${DIGEST}" >> "$GITHUB_STEP_SUMMARY"
-          echo "PASS: account-auth-image (${REPO_LOWER}@${DIGEST})" >&3
+          DOCKER_BUILDKIT=0 docker build -t "$TAG_URI" "$CTX" >"$BUILD_LOG" 2>&1 || {
+            tail -n 20 "$BUILD_LOG" | sed -E 's/[A-Za-z0-9_/+=-]{48,}/[REDACTED]/g' >&3 || true
+            exit 1
+          }
+          timeout 600 docker push "$TAG_URI" >"$PUSH_LOG" 2>&1 || {
+            tail -n 30 "$PUSH_LOG" | sed -E 's/[A-Za-z0-9_/+=-]{48,}/[REDACTED]/g' >&3 || true
+            exit 1
+          }
+          IMAGE_REF="$(docker inspect --format='{{index .RepoDigests 0}}' "$TAG_URI")"
+          [[ "$IMAGE_REF" =~ ^ccr\.ccs\.tencentyun\.com/tryjoy/tryfun-account-auth@sha256:[a-f0-9]{64}$ ]]
+          echo "IMAGE_REF=${IMAGE_REF}" >> "$GITHUB_STEP_SUMMARY"
+          echo "PASS: account-auth-image (${IMAGE_REF})" >&3
 
       - name: Cleanup private source and registry auth
         if: always()
         run: |
           docker logout "${{ vars.TCR_REGISTRY_HOST || 'ccr.ccs.tencentyun.com' }}" >/dev/null 2>&1 || true
-          rm -rf -- "$RUNNER_TEMP/src" "$RUNNER_TEMP/mvn.log" "$RUNNER_TEMP/buildx.log" "$RUNNER_TEMP/buildx-meta.json"
+          rm -rf -- "$RUNNER_TEMP/src" "$RUNNER_TEMP/mvn.log" "$RUNNER_TEMP/docker-build.log" "$RUNNER_TEMP/docker-push.log"
