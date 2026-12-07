@@ -128,13 +128,19 @@ jobs:
           [[ -n "$IMAGE_REPO" ]]
           META="$RUNNER_TEMP/buildx-meta.json"
           REPO_LOWER="${IMAGE_REPO,,}"
-          docker buildx build \
+          BUILDX_LOG="$RUNNER_TEMP/buildx.log"
+          unset GITHUB_ACTIONS
+          timeout 1200 docker buildx build \
+            --progress=plain \
             --provenance=false \
             --sbom=false \
             --tag "${REPO_LOWER}:sha-${SOURCE_SHA}" \
             --output "type=image,push=true" \
             --metadata-file "$META" \
-            "$RUNNER_TEMP/src/tryfun-parent/tryfun-account-auth"
+            "$RUNNER_TEMP/src/tryfun-parent/tryfun-account-auth" >"$BUILDX_LOG" 2>&1 || {
+              tail -n 30 "$BUILDX_LOG" | sed -E 's/[A-Za-z0-9_/+=-]{48,}/[REDACTED]/g' >&3 || true
+              exit 1
+            }
           DIGEST="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1]))["containerimage.digest"]; assert d.startswith("sha256:"); print(d)' "$META")"
           echo "IMAGE_REF=${REPO_LOWER}@${DIGEST}" >> "$GITHUB_STEP_SUMMARY"
           echo "PASS: account-auth-image (${REPO_LOWER}@${DIGEST})" >&3
@@ -143,4 +149,4 @@ jobs:
         if: always()
         run: |
           docker logout "${{ vars.TCR_REGISTRY_HOST || 'ccr.ccs.tencentyun.com' }}" >/dev/null 2>&1 || true
-          rm -rf -- "$RUNNER_TEMP/src" "$RUNNER_TEMP/mvn.log" "$RUNNER_TEMP/buildx-meta.json"
+          rm -rf -- "$RUNNER_TEMP/src" "$RUNNER_TEMP/mvn.log" "$RUNNER_TEMP/buildx.log" "$RUNNER_TEMP/buildx-meta.json"
