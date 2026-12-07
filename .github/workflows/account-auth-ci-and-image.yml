@@ -109,6 +109,7 @@ jobs:
             mvn -B -ntp -pl tryfun-account-auth test package
           ) >"$WORK_LOG" 2>&1 || {
             grep -E '^(Tests run:|\[ERROR\]|Results:)' "$WORK_LOG" | tail -n 30 >&3 || true
+            grep -h -A 18 '<<< FAILURE\|<<< ERROR' "$RUNNER_TEMP/src/tryfun-parent/tryfun-account-auth/target/surefire-reports"/*.txt 2>/dev/null | head -n 60 >&3 || true
             exit 1
           }
           grep -E 'Tests run:' "$WORK_LOG" | tail -n 10 >&3 || true
