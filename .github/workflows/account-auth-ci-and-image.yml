@@ -30,14 +30,74 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build-and-publish:
+  seed-base-image:
+    if: ${{ inputs.publish_image }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 24
+    steps:
+      - name: Login to container registry
+        env:
+          REGISTRY_HOST: ${{ vars.TCR_REGISTRY_HOST }}
+          REGISTRY_USER: ${{ vars.TCR_USERNAME }}
+          REGISTRY_TOKEN: ${{ secrets.TCR_PUSH_TOKEN }}
+        run: |
+          set -euo pipefail
+          exec 3>&1
+          trap 'echo "::error::Registry login failed" >&3' ERR
+          exec >/dev/null 2>&1
+          [[ -n "$REGISTRY_HOST" && -n "$REGISTRY_USER" && -n "$REGISTRY_TOKEN" ]]
+          unset GITHUB_ACTIONS
+          printf '%s\n' "$REGISTRY_TOKEN" | docker login "$REGISTRY_HOST" -u "$REGISTRY_USER" --password-stdin
+          echo "PASS: registry-login" >&3
+
+      - name: Seed eclipse-temurin 8-jre-alpine base layers in CCR once
+        env:
+          IMAGE_REPO: ${{ vars.ACCOUNT_AUTH_IMAGE_REPOSITORY }}
+        run: |
+          set -euo pipefail
+          exec 3>&1
+          trap 'echo "::error::Base image seed failed" >&3' ERR
+          exec >/dev/null 2>&1
+          [[ -n "$IMAGE_REPO" ]]
+          REPO_LOWER="${IMAGE_REPO,,}"
+          BASE_TAG="${REPO_LOWER}:base-jre8"
+          unset GITHUB_ACTIONS
+          if docker manifest inspect "$BASE_TAG" >/dev/null 2>&1; then
+            echo "PASS: base-jre8 already seeded (${BASE_TAG})" >&3
+            exit 0
+          fi
+          docker pull eclipse-temurin:8-jre-alpine
+          docker tag eclipse-temurin:8-jre-alpine "$BASE_TAG"
+          SEED_LOG="$RUNNER_TEMP/seed-push.log"
+          timeout 1100 docker push "$BASE_TAG" >"$SEED_LOG" 2>&1 || {
+            tail -n 25 "$SEED_LOG" | sed -E 's/[A-Za-z0-9_/+=-]{48,}/[REDACTED]/g' >&3 || true
+            exit 1
+          }
+          echo "PASS: seeded ${BASE_TAG}" >&3
+
+      - name: Cleanup registry auth
+        if: always()
+        run: |
+          docker logout "${{ vars.TCR_REGISTRY_HOST || 'ccr.ccs.tencentyun.com' }}" >/dev/null 2>&1 || true
+          rm -f -- "$RUNNER_TEMP/seed-push.log"
+
+  build-and-publish:
+    needs: [seed-base-image]
+    if: ${{ !cancelled() && (needs.seed-base-image.result == 'success' || needs.seed-base-image.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 24
     steps:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "8"
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: m2-tryfun-${{ runner.os }}-v1
+          restore-keys: |
+            m2-tryfun-${{ runner.os }}-
 
       - name: Login to container registry if publishing
         if: ${{ inputs.publish_image }}
@@ -51,6 +111,7 @@ jobs:
           trap 'echo "::error::Registry login failed" >&3' ERR
           exec >/dev/null 2>&1
           [[ -n "$REGISTRY_HOST" && -n "$REGISTRY_USER" && -n "$REGISTRY_TOKEN" ]]
+          unset GITHUB_ACTIONS
           printf '%s\n' "$REGISTRY_TOKEN" | docker login "$REGISTRY_HOST" -u "$REGISTRY_USER" --password-stdin
           echo "PASS: registry-login" >&3
 
@@ -131,11 +192,11 @@ jobs:
           BUILD_LOG="$RUNNER_TEMP/docker-build.log"
           PUSH_LOG="$RUNNER_TEMP/docker-push.log"
           unset GITHUB_ACTIONS
-          DOCKER_BUILDKIT=0 docker build -t "$TAG_URI" "$CTX" >"$BUILD_LOG" 2>&1 || {
-            tail -n 20 "$BUILD_LOG" | sed -E 's/[A-Za-z0-9_/+=-]{48,}/[REDACTED]/g' >&3 || true
+          DOCKER_BUILDKIT=1 docker build -t "$TAG_URI" "$CTX" >"$BUILD_LOG" 2>&1 || {
+            tail -n 25 "$BUILD_LOG" | sed -E 's/[A-Za-z0-9_/+=-]{48,}/[REDACTED]/g' >&3 || true
             exit 1
           }
-          timeout 600 docker push "$TAG_URI" >"$PUSH_LOG" 2>&1 || {
+          timeout 900 docker push "$TAG_URI" >"$PUSH_LOG" 2>&1 || {
             tail -n 30 "$PUSH_LOG" | sed -E 's/[A-Za-z0-9_/+=-]{48,}/[REDACTED]/g' >&3 || true
             exit 1
           }
