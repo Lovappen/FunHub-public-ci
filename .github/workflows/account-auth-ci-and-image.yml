@@ -314,25 +314,25 @@ jobs:
 
           if ! "$CRANE" digest "$DEPS_ALL_TAG" >/dev/null 2>&1; then
             python3 - "$RUNNER_TEMP/unpacked" "$RUNNER_TEMP/layers" >&3 <<'PY'
-            import os, shutil, sys
-            unpacked, layers = sys.argv[1], sys.argv[2]
-            lib_dir = os.path.join(unpacked, "BOOT-INF", "lib")
-            jars = []
-            for name in os.listdir(lib_dir):
-                p = os.path.join(lib_dir, name)
-                if os.path.isfile(p):
-                    jars.append((os.path.getsize(p), name, p))
-            jars.sort(key=lambda t: (-t[0], t[1]))
-            buckets = [0] * 8
-            for i in range(8):
-                os.makedirs(os.path.join(layers, f"b{i}", "app", "lib"), exist_ok=True)
-            for sz, name, p in jars:
-                idx = min(range(8), key=lambda k: buckets[k])
-                buckets[idx] += sz
-                shutil.copy2(p, os.path.join(layers, f"b{idx}", "app", "lib", name))
-            for i in range(2, 8):
-                print(f"STAGE2_BUCKET_MB b{i}={buckets[i]/1048576:.2f}", flush=True)
-            PY
+          import os, shutil, sys
+          unpacked, layers = sys.argv[1], sys.argv[2]
+          lib_dir = os.path.join(unpacked, "BOOT-INF", "lib")
+          jars = []
+          for name in os.listdir(lib_dir):
+              p = os.path.join(lib_dir, name)
+              if os.path.isfile(p):
+                  jars.append((os.path.getsize(p), name, p))
+          jars.sort(key=lambda t: (-t[0], t[1]))
+          buckets = [0] * 8
+          for i in range(8):
+              os.makedirs(os.path.join(layers, f"b{i}", "app", "lib"), exist_ok=True)
+          for sz, name, p in jars:
+              idx = min(range(8), key=lambda k: buckets[k])
+              buckets[idx] += sz
+              shutil.copy2(p, os.path.join(layers, f"b{idx}", "app", "lib", name))
+          for i in range(2, 8):
+              print(f"STAGE2_BUCKET_MB b{i}={buckets[i]/1048576:.2f}", flush=True)
+          PY
             chmod -R a+rX "$RUNNER_TEMP/layers"
             for b in b2 b3 b4 b5 b6 b7; do
               tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner \
