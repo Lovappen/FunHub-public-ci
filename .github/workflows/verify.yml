@@ -2,6 +2,17 @@ name: FunHub verification
 
 on:
   workflow_dispatch:
+    inputs:
+      lane:
+        description: Verification lane to run (all, server, guest, or host)
+        required: false
+        default: all
+        type: choice
+        options:
+          - all
+          - server
+          - guest
+          - host
 
 permissions:
   contents: read
@@ -12,19 +23,42 @@ concurrency:
 
 jobs:
   verify:
-    if: github.ref == 'refs/heads/main'
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      github.event.repository.fork == false
     name: ${{ matrix.lane }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
-        lane: [server, guest, host]
+        lane: ${{ inputs.lane == 'server' && fromJSON('["server"]') || inputs.lane == 'guest' && fromJSON('["guest"]') || inputs.lane == 'host' && fromJSON('["host"]') || fromJSON('["server", "guest", "host"]') }}
     steps:
+      - name: Enforce isolated execution guards
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GIT_REF: ${{ github.ref }}
+          REPO_FORK: ${{ github.event.repository.fork }}
+          RUNNER_DEBUG_MODE: ${{ runner.debug }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" != "workflow_dispatch" || "$GIT_REF" != "refs/heads/main" || "$REPO_FORK" != "false" ]]; then
+            printf '%s\n' 'Execution guard: failed (exit 1)'
+            exit 1
+          fi
+          if [[ -n "$RUNNER_DEBUG_MODE" || -n "${ACTIONS_STEP_DEBUG:-}" || -n "${ACTIONS_RUNNER_DEBUG:-}" ]]; then
+            printf '%s\n' 'Execution guard: failed (exit 1)'
+            exit 1
+          fi
+          printf '%s\n' 'Execution guard: passed (exit 0)'
       - uses: actions/checkout@v4
+        if: github.ref == 'refs/heads/main' && github.event.repository.fork == false && runner.debug == ''
         with:
           persist-credentials: false
       - name: Download fixed source snapshots
+        if: github.ref == 'refs/heads/main' && github.event.repository.fork == false && runner.debug == ''
         shell: bash
         env:
           LANE: ${{ matrix.lane }}
@@ -37,27 +71,32 @@ jobs:
           printf 'FUNHUB_CI_DIR=%s\n' "$scratch" >>"$GITHUB_ENV"
           mkdir "$scratch/work" "$scratch/Github"
           if ! python3 snapshots.py extract funhub "$scratch/work/FunHub" >"$scratch/private.log" 2>&1; then
-            printf '%s\n' 'FunHub snapshot failed. Refresh snapshots before dispatching again.'
+            unset FUNHUB_SOURCE_SNAPSHOT_URL TFTC_SOURCE_SNAPSHOT_URL
+            printf '%s\n' 'Pinned FunHub snapshot: failed (exit 1)'
             exit 1
           fi
-          printf '%s\n' 'Pinned FunHub snapshot: passed'
+          unset FUNHUB_SOURCE_SNAPSHOT_URL
+          printf '%s\n' 'Pinned FunHub snapshot: passed (exit 0)'
           if [[ "$LANE" == host ]]; then
             if ! python3 snapshots.py extract tftc "$scratch/Github/pocket-tftc" >>"$scratch/private.log" 2>&1; then
-              printf '%s\n' 'TFTC snapshot failed. Refresh snapshots before dispatching again.'
+              unset TFTC_SOURCE_SNAPSHOT_URL
+              printf '%s\n' 'Pinned TFTC snapshot: failed (exit 1)'
               exit 1
             fi
-            printf '%s\n' 'Pinned TFTC snapshot: passed'
+            printf '%s\n' 'Pinned TFTC snapshot: passed (exit 0)'
           fi
+          unset TFTC_SOURCE_SNAPSHOT_URL
       - uses: actions/setup-java@v4
-        if: matrix.lane == 'server'
+        if: matrix.lane == 'server' && github.ref == 'refs/heads/main' && github.event.repository.fork == false && runner.debug == ''
         with:
           distribution: temurin
           java-version: '17'
       - uses: actions/setup-node@v4
-        if: matrix.lane != 'host'
+        if: matrix.lane != 'host' && github.ref == 'refs/heads/main' && github.event.repository.fork == false && runner.debug == ''
         with:
           node-version: '22'
       - name: Run isolated verification
+        if: github.ref == 'refs/heads/main' && github.event.repository.fork == false && runner.debug == ''
         shell: bash
         env:
           LANE: ${{ matrix.lane }}
@@ -71,12 +110,16 @@ jobs:
           scratch="$FUNHUB_CI_DIR"
           app_repo="$scratch/work/FunHub"
           log="$scratch/private.log"
+          mkdir -p "$scratch/npm-cache" "$scratch/bun-cache"
+          export NPM_CONFIG_CACHE="$scratch/npm-cache"
+          export BUN_INSTALL_CACHE_DIR="$scratch/bun-cache"
+          export BUN_RUNTIME_TRANSPILER_CACHE_PATH=0
 
           run_stage() {
             local stage="$1"
             shift
             if "$@" >>"$log" 2>&1; then
-              printf '%s: passed\n' "$stage"
+              printf '%s: passed (exit 0)\n' "$stage"
             else
               local status=$?
               printf '%s: failed (exit %s)\n' "$stage" "$status"
@@ -84,9 +127,98 @@ jobs:
             fi
           }
 
+          run_guest_bun_stage() {
+            local stage="$1"
+            local workdir="$2"
+            local file_count="$3"
+            shift 3
+            local junit_xml="$scratch/guest-junit.xml"
+            rm -f "$junit_xml"
+            local status=0
+            (
+              cd "$workdir"
+              bun test --reporter=junit --reporter-outfile="$junit_xml" "$@"
+            ) >>"$log" 2>&1 || status=$?
+            local parse_status=0
+            python3 - "$stage" "$file_count" "$junit_xml" "$status" <<'PYTHON' 2>>"$log" || parse_status=$?
+          from pathlib import Path
+          import sys
+          import xml.etree.ElementTree as ET
+
+          stage = sys.argv[1]
+          file_count = int(sys.argv[2])
+          xml_path = Path(sys.argv[3])
+          bun_exit = int(sys.argv[4])
+
+          passed = 0
+          failed = 0
+          skipped = 0
+
+          def safe_int(val):
+              try:
+                  return int(val or 0)
+              except (TypeError, ValueError):
+                  return 0
+
+          def walk_suite(suite):
+              global passed, failed, skipped
+              child_suites = [c for c in suite if c.tag == "testsuite"]
+              child_cases = [c for c in suite if c.tag == "testcase"]
+              for case in child_cases:
+                  if case.find("failure") is not None or case.find("error") is not None:
+                      failed += 1
+                  elif case.find("skipped") is not None or case.get("status") == "skipped":
+                      skipped += 1
+                  else:
+                      passed += 1
+              for child in child_suites:
+                  walk_suite(child)
+              if not child_suites and not child_cases:
+                  tests_attr = safe_int(suite.get("tests"))
+                  fail_attr = safe_int(suite.get("failures")) + safe_int(suite.get("errors"))
+                  skip_attr = safe_int(suite.get("skipped"))
+                  if tests_attr > 0 or fail_attr > 0 or skip_attr > 0:
+                      passed += max(0, tests_attr - fail_attr - skip_attr)
+                      failed += fail_attr
+                      skipped += skip_attr
+
+          xml_valid = False
+          if xml_path.is_file() and xml_path.stat().st_size > 0:
+              try:
+                  root = ET.parse(xml_path).getroot()
+              except (OSError, ET.ParseError):
+                  xml_valid = False
+              else:
+                  xml_valid = True
+                  if root.tag == "testsuites":
+                      for child in root:
+                          if child.tag == "testsuite":
+                              walk_suite(child)
+                  elif root.tag == "testsuite":
+                      walk_suite(root)
+
+          total = passed + failed + skipped
+          if not xml_valid or (total == 0 and bun_exit != 0):
+              exit_code = bun_exit if bun_exit != 0 else 1
+              print(f"{stage}: failed (exit {exit_code}, files={file_count}, tests=0, pass=0, fail=0, skip=0)")
+              raise SystemExit(exit_code)
+
+          if bun_exit != 0 or failed > 0 or passed == 0:
+              exit_code = bun_exit if bun_exit != 0 else 1
+              print(f"{stage}: failed (exit {exit_code}, files={file_count}, tests={total}, pass={passed}, fail={failed}, skip={skipped})")
+              raise SystemExit(exit_code)
+
+          print(f"{stage}: passed (exit 0, files={file_count}, tests={total}, pass={passed}, fail={failed}, skip={skipped})")
+          PYTHON
+            rm -f "$junit_xml"
+            if (( parse_status != 0 )); then
+              exit "$parse_status"
+            fi
+          }
+
           if [[ "$LANE" == host ]]; then
             if [[ -z "$POCKET_KEY" ]]; then
-              printf '%s\n' 'Pocket checkout: POCKET_SOURCE_DEPLOY_KEY is required.'
+              printf '%s\n' 'Pocket checkout: failed (exit 1)'
               exit 1
             fi
             ssh_dir="$scratch/ssh"
@@ -244,13 +376,13 @@ jobs:
               ):
                   raise SystemExit(1)
           PYTHON
-                printf '%s\n' 'Server compilation and tests: passed'
+                printf '%s\n' 'Server compilation and tests: passed (exit 0)'
               else
                 if grep -Eq 'Could not resolve dependencies|Could not transfer artifact|Non-resolvable parent POM' "$log"; then
                   printf '%s\n' 'Server failure phase: dependency resolution'
                 elif grep -Eq 'COMPILATION ERROR|Compilation failure' "$log"; then
                   printf '%s\n' 'Server failure phase: compilation'
-                  python3 - "$log" <<'PYTHON'
+                  python3 - "$log" <<'PYTHON' 2>>"$log" || true
           from pathlib import Path
           import re
           import sys
@@ -275,17 +407,111 @@ jobs:
               fi
               ;;
             guest)
+              run_stage 'Guest JS runtime installation' npm install --prefix "$scratch/bun-tools" \
+                --ignore-scripts --no-audit --no-fund @oven/bun-linux-x64@1.3.9
+              export PATH="$scratch/bun-tools/node_modules/@oven/bun-linux-x64/bin:$PATH"
+              run_stage 'Guest JS runtime verification' bun --version
+
               cd "$app_repo/FunHub/js"
-              run_stage 'Guest dev dependency installation' npm ci --ignore-scripts
+              run_stage 'Guest dev dependency installation' npm ci --ignore-scripts --no-audit --no-fund
               run_stage 'Guest TypeScript check' npm run check
-              run_stage 'Guest auth and navigation tests' npm exec --yes --package=bun@1.3.9 -- bun test \
+
+              run_guest_bun_stage 'Guest auth and navigation tests' "$app_repo/FunHub/js" 5 \
                 mini-apps/auth/index.test.ts \
                 mini-apps/auth/legal-documents.test.ts \
                 mini-apps/auth/privacy-consent.test.ts \
                 system-ui/trusted-api.oauth.test.ts \
                 shared/home-entry-data.test.ts
-              run_stage 'Guest shared sign-in routing test' npm exec --yes --package=bun@1.3.9 -- bun test \
-                --test-name-pattern 'routes TryJoy OTP to its own endpoints' system-ui/trusted-api.test.ts
+
+              run_guest_bun_stage 'Guest shared sign-in routing test' "$app_repo/FunHub/js" 1 \
+                --test-name-pattern 'routes TryJoy OTP to its own endpoints' \
+                system-ui/trusted-api.test.ts
+
+              run_guest_bun_stage 'Guest back-gesture unit tests' "$app_repo/FunHub/js" 2 \
+                shared/back-gesture-input.test.ts \
+                system-ui/home-activity-motion.test.ts
+
+              loopback_wrapper="$scratch/surface_back_loopback.test.ts"
+              cat >"$loopback_wrapper" <<'EOF'
+          import { test } from 'bun:test';
+
+          test('verify_surface_back_loopback', async () => {
+            await import(process.env.LOOPBACK_SCRIPT!);
+          });
+          EOF
+              export LOOPBACK_SCRIPT="$app_repo/FunHub/tool/verify_surface_back_loopback.ts"
+              run_guest_bun_stage 'Guest surface-back loopback test' "$app_repo" 1 "$loopback_wrapper"
+              unset LOOPBACK_SCRIPT
+              rm -f "$loopback_wrapper"
+
+              standalone_tests=()
+              while IFS= read -r test_entry; do
+                [[ -n "$test_entry" ]] && standalone_tests+=("$test_entry")
+              done < <(python3 - "$app_repo/FunHub/js" <<'PYTHON' 2>>"$log"
+          import sys
+          from pathlib import Path
+
+          js_root = Path(sys.argv[1])
+          excluded = {
+              "mini-apps/devices/guest-lifecycle.test.ts",
+              "mini-apps/devices/index.test.ts",
+              "mini-apps/devices/pocket-api.test.ts",
+              "mini-apps/devices/pocket-microphone.test.ts",
+              "mini-apps/settings/notification-preferences.test.ts",
+              "mini-apps/settings/system-notifications.test.ts",
+              "mini-apps/settings/video-staging-cache.test.ts",
+              "mini-apps/video-link/local-linkage.test.ts",
+              "mini-apps/video-link/pocket-media.test.ts",
+              "system-ui/device-control.test.ts",
+              "system-ui/device-runtime.test.ts",
+              "system-ui/runtime.mx.test.ts",
+              "system-ui/runtime.remote-lifecycle.test.ts",
+              "system-ui/runtime.test.ts",
+              "system-ui/runtime.video-device-picker.test.ts",
+              "visual-fixtures/control-gesture-pad/gesture-pad-native.test.ts",
+          }
+          tests = sorted(
+              path.relative_to(js_root).as_posix()
+              for pattern in ("**/*.test.ts", "**/*.test.tsx")
+              for path in js_root.glob(pattern)
+              if "node_modules" not in path.parts
+              and path.relative_to(js_root).as_posix() not in excluded
+          )
+          for item in tests:
+              print(item)
+          PYTHON
+              )
+              if (( ${#standalone_tests[@]} == 0 )); then
+                printf '%s\n' 'Guest standalone JS unit tests: failed (exit 1, files=0, tests=0, pass=0, fail=0, skip=0)'
+                exit 1
+              fi
+              run_guest_bun_stage 'Guest standalone JS unit tests' "$app_repo/FunHub/js" "${#standalone_tests[@]}" "${standalone_tests[@]}"
+
+              verify_compositor_script() {
+                local script_path="$app_repo/FunHub/tool/prepare_pocket_compositor.sh"
+                local patch_dir="$app_repo/FunHub/tool/pocket-sdk-patches"
+                bash -n "$script_path"
+                local mock_sdk="$scratch/mock-pocket-sdk"
+                rm -rf "$mock_sdk"
+                mkdir -p \
+                  "$mock_sdk/sdk/packages/pocket_flutter/lib/src" \
+                  "$mock_sdk/sdk/packages/pocket_ui/src/back-navigation" \
+                  "$mock_sdk/sdk/packages/pocket_system/lib/src"
+                : >"$mock_sdk/sdk/packages/pocket_flutter/lib/src/pocket_view.dart"
+                : >"$mock_sdk/sdk/packages/pocket_ui/src/back-navigation/platform-policy.ts"
+                : >"$mock_sdk/sdk/packages/pocket_system/lib/src/pocket_back_boundary.dart"
+                local fn_def
+                fn_def="$(sed -n '/^is_patch_superseded_upstream()/,/^}/p' "$script_path")"
+                [[ -n "$fn_def" ]]
+                eval "$fn_def"
+                local pocket_root="$mock_sdk"
+                is_patch_superseded_upstream "$patch_dir/back-content-swipe.patch"
+                ! is_patch_superseded_upstream "$patch_dir/compositor-full-viewport.patch"
+                rm "$mock_sdk/sdk/packages/pocket_ui/src/back-navigation/platform-policy.ts"
+                ! is_patch_superseded_upstream "$patch_dir/back-content-swipe.patch"
+                rm -rf "$mock_sdk"
+              }
+              run_stage 'Guest compositor script syntax and upstream skip checks' verify_compositor_script
               ;;
             host)
               cd "$app_repo/FunHub"
@@ -305,3 +531,13 @@ jobs:
               exit 2
               ;;
           esac
+      - name: Clean up isolated workspace
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "${FUNHUB_CI_DIR:-}" && -d "$FUNHUB_CI_DIR" ]]; then
+            rm -rf "$FUNHUB_CI_DIR"
+          fi
+          rm -rf "$RUNNER_TEMP"/funhub-verification.*
+          printf '%s\n' 'Workspace cleanup: passed (exit 0)'

@@ -19,6 +19,12 @@ SOURCES = {
     "funhub": ("Lovappen/FunHubMono", "FUNHUB_SOURCE_SNAPSHOT_URL"),
     "tftc": ("Lovappen/pocket-tftc", "TFTC_SOURCE_SNAPSHOT_URL"),
 }
+LANE_SOURCES = {
+    "all": ("funhub", "tftc"),
+    "server": ("funhub",),
+    "guest": ("funhub",),
+    "host": ("funhub", "tftc"),
+}
 
 
 PINS_FILENAME_PATTERN = re.compile(r"source-pins(-[a-z0-9]+)?\.json")
@@ -39,6 +45,14 @@ def validate_secret_prefix(secret_prefix):
     if not isinstance(secret_prefix, str) or not SECRET_PREFIX_PATTERN.fullmatch(secret_prefix):
         raise SnapshotError("Secret prefix is invalid.")
     return secret_prefix
+
+
+def validate_lane(lane, workflow):
+    if lane not in LANE_SOURCES:
+        raise SnapshotError("Verification lane is invalid.")
+    if lane != "all" and workflow != "verify.yml":
+        raise SnapshotError("Single-lane selection is only supported for verify.yml.")
+    return lane
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -89,22 +103,29 @@ def gh(*args, data=None):
     return result.stdout
 
 
-def dispatch(pins_file="source-pins.json", workflow="verify.yml", secret_prefix=""):
+def dispatch(pins_file="source-pins.json", workflow="verify.yml", secret_prefix="", lane="all"):
     pins_file = validate_pins_filename(pins_file)
     secret_prefix = validate_secret_prefix(secret_prefix)
+    lane = validate_lane(lane, workflow)
     pins = json.loads(gh("api", "-H", "Accept: application/vnd.github.raw+json",
                          f"repos/{CI_REPO}/contents/{pins_file}?ref=main"))
     token = os.environ.pop("FUNHUB_SNAPSHOT_READ_TOKEN", "") or gh("auth", "token", "--hostname", "github.com").strip()
     if not token:
         raise SnapshotError("GitHub CLI login is required to request snapshots.")
+    selected_sources = LANE_SOURCES[lane]
     locations = {
-        f"{secret_prefix}{secret}": request_url(repository, pin_for(pins, source), token)
-        for source, (repository, secret) in SOURCES.items()
+        f"{secret_prefix}{SOURCES[source][1]}": request_url(SOURCES[source][0], pin_for(pins, source), token)
+        for source in selected_sources
     }
     for secret, location in locations.items():
         gh("secret", "set", secret, "--repo", CI_REPO, data=location)
-    gh("workflow", "run", workflow, "--repo", CI_REPO, "--ref", "main")
-    print("Issued two temporary source snapshots and dispatched verification.")
+    run_args = ["workflow", "run", workflow, "--repo", CI_REPO, "--ref", "main"]
+    if lane != "all":
+        run_args.extend(["-f", f"lane={lane}"])
+    gh(*run_args)
+    count_word = "one temporary source snapshot" if len(locations) == 1 else "two temporary source snapshots"
+    lane_label = f"{lane} verification" if lane != "all" else "verification"
+    print(f"Issued {count_word} and dispatched {lane_label}.")
 
 
 def extract(source, dest, pins_file="source-pins.json", secret_prefix=""):
@@ -153,6 +174,7 @@ def main(argv=None):
     dispatcher.add_argument("--pins", default="source-pins.json")
     dispatcher.add_argument("--workflow", default="verify.yml")
     dispatcher.add_argument("--secret-prefix", default="")
+    dispatcher.add_argument("--lane", choices=tuple(LANE_SOURCES), default="all")
     extraction = commands.add_parser("extract")
     extraction.add_argument("--pins", default="source-pins.json")
     extraction.add_argument("--secret-prefix", default="")
@@ -161,7 +183,12 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.command == "dispatch":
-            dispatch(pins_file=args.pins, workflow=args.workflow, secret_prefix=args.secret_prefix)
+            dispatch(
+                pins_file=args.pins,
+                workflow=args.workflow,
+                secret_prefix=args.secret_prefix,
+                lane=args.lane,
+            )
         else:
             extract(args.source, args.dest, pins_file=args.pins, secret_prefix=args.secret_prefix)
     except HTTPError as error:
